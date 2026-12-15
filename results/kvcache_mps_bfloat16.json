@@ -1,0 +1,45 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "device": "mps",
+  "dtype": "bfloat16",
+  "prompt_tokens": 248,
+  "kv_bytes_per_token": 12288,
+  "rows": [
+    {
+      "new_tokens": 32,
+      "naive_tok_s": 18.660520163457747,
+      "cached_tok_s": 65.06565611677077,
+      "speedup": 3.486808274733231,
+      "ttft_ms": 38.42208300011407,
+      "decode_tok_s": 68.37398205533063,
+      "identical_tokens": true
+    },
+    {
+      "new_tokens": 128,
+      "naive_tok_s": 16.55752872933375,
+      "cached_tok_s": 69.53425291929604,
+      "speedup": 4.199555021523674,
+      "ttft_ms": 37.491457999976774,
+      "decode_tok_s": 70.42535015554172,
+      "identical_tokens": true
+    },
+    {
+      "new_tokens": 256,
+      "naive_tok_s": 14.20529963343786,
+      "cached_tok_s": 69.81862454442829,
+      "speedup": 4.914970211545711,
+      "ttft_ms": 37.3887079999804,
+      "decode_tok_s": 70.26235977262874,
+      "identical_tokens": true
+    },
+    {
+      "new_tokens": 512,
+      "naive_tok_s": 8.326259773165932,
+      "cached_tok_s": 67.93055045132736,
+      "speedup": 8.158591288522556,
+      "ttft_ms": 49.84470899989901,
+      "decode_tok_s": 68.24922203202706,
+      "identical_tokens": true
+    }
+  ]
+}

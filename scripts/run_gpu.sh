@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Run the whole test suite and every benchmark on an NVIDIA GPU (Colab, Kaggle, or a rented box).
+#
+#   In Colab: Runtime -> Change runtime type -> T4 GPU, upload this project folder (or git clone it), then
+#     !cd nanoserve && bash scripts/run_gpu.sh
+#
+# Results land in results/*.json, named by device. Nothing here needs a Hugging Face token.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+nvidia-smi --query-gpu=name,memory.total --format=csv
+pip install -q torch safetensors huggingface_hub tokenizers jinja2 fastapi uvicorn transformers pytest httpx pyarrow triton
+
+# bf16 needs compute capability 8.0+ (A100, L4, RTX 30xx/40xx). The T4 (7.5) emulates it slowly: use float16 there.
+DTYPE=$(python -c "import torch; print('bfloat16' if torch.cuda.get_device_capability()[0] >= 8 else 'float16')")
+echo "using dtype=$DTYPE"
+
+python - <<'EOF'
+from huggingface_hub import hf_hub_download
+hf_hub_download("Salesforce/wikitext", "wikitext-2-raw-v1/test-00000-of-00001.parquet",
+                repo_type="dataset", local_dir="data")
+EOF
+
+echo "== tests (including the Triton kernel tests, which skip on a Mac)"
+python -m pytest -q
+
+echo "== Phase 1: parity with Hugging Face"
+python scripts/check_parity.py --device cuda --dtype float32
+
+echo "== Phase 2: KV-cache"
+python scripts/bench_kvcache.py --device cuda --dtype "$DTYPE"
+
+echo "== Phase 3: paged attention"
+python scripts/bench_paged.py --device cuda --dtype "$DTYPE" --num-prompts 64 --batch-sizes 8 16 32 64
+
+echo "== Phase 4: continuous batching"
+python scripts/bench_serving.py --device cuda --dtype "$DTYPE" --rates 4 16 64 --num-requests 200 --max-batch 64
+
+echo "== Phase 5: speculative decoding"
+python scripts/bench_speculative.py --device cuda --dtype "$DTYPE"
+
+echo "== Phase 5: quantization"
+python scripts/eval_quant.py --device cuda --dtype "$DTYPE"
+python scripts/eval_quant.py --device cuda --dtype "$DTYPE" --model Qwen/Qwen2.5-1.5B-Instruct
+
+echo "== Phase 5: Triton kernel"
+python scripts/bench_triton.py
+
+ls -1 results/

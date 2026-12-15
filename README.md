@@ -1,0 +1,343 @@
+# nanoserve
+
+A small LLM inference engine built from scratch in PyTorch: a Llama-style
+transformer written by hand, then a paged KV-cache, continuous batching,
+speculative decoding, quantization and a custom Triton kernel. Think of it as a
+small vLLM that you can read in an afternoon.
+
+`transformers` is used only as a reference to check outputs against. The engine
+itself imports nothing from it.
+
+## Status
+
+| Phase | What | Status |
+|---|---|---|
+| 1 | Llama/Qwen transformer from scratch (RoPE, RMSNorm, GQA, SwiGLU), loads HF safetensors | ✅ done, bit-exact vs HF |
+| 2 | KV-cache + streaming API (FastAPI, SSE) | ✅ done, up to 8.2× faster than naive |
+| 3 | Paged attention (block table, fixed-size KV blocks) | ✅ done, KV waste 62% → 1.6% |
+| 4 | Continuous batching scheduler | ✅ done, 5.4× sequential, 1.5× static; TTFT 4.3 s → 0.06 s |
+| 5 | Speculative decoding, INT8/INT4 quantization, fused Triton kernel | ✅ built and tested on Mac; Triton kernel and GPU numbers pending a GPU run |
+| 6 | Benchmarks vs HF and vLLM: throughput, TTFT, p99; perplexity after quantization | ⏭ next, needs NVIDIA GPU (`scripts/run_gpu.sh`) |
+| 7 | Live dashboard, OpenAI-compatible API, Docker image | |
+
+### Phase 1 results (measured)
+
+`python scripts/check_parity.py`, which runs 4 prompts and 32 greedy tokens each:
+
+| Model | Arch | Device / dtype | max \|Δlogit\| vs HF | Top-1 agree | Greedy output |
+|---|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct | qwen2 (GQA 14/2, qkv bias, tied emb) | CPU fp32 | **0.0** | 100% | identical |
+| SmolLM2-135M | llama (GQA 9/3) | CPU fp32 | **0.0** | 100% | identical |
+| Qwen2.5-0.5B-Instruct | qwen2 | Apple MPS bf16 | ≤ 0.81 | 100% | 3/4 identical (bf16 rounding) |
+
+Naive generation, which re-runs the whole sequence every token, does about 15 tok/s on CPU
+and about 50 tok/s on an M-series GPU (MPS). That's the baseline the Phase 2 KV-cache improves on.
+
+What it took to get exact parity: computing RoPE inverse frequencies in float32
+as the reference does, since float64 gave ~6e-5 drift. Also, Qwen's
+`generation_config.json` sets `repetition_penalty=1.1`, which HF `generate()`
+applies even with `do_sample=False`, so a "greedy" comparison has to turn it off.
+
+### Phase 2 results (measured)
+
+`python scripts/bench_kvcache.py --device mps --dtype bfloat16`: Qwen2.5-0.5B-Instruct on an
+Apple M5 (MPS), 248-token prompt, greedy, batch size 1, median of 3 runs:
+
+| New tokens | Naive tok/s | KV-cache tok/s | Speedup | TTFT | Same tokens |
+|---|---|---|---|---|---|
+| 32  | 18.7 | 65.1 | 3.5× | 38 ms | ✅ |
+| 128 | 16.6 | 69.5 | 4.2× | 38 ms | ✅ |
+| 256 | 14.2 | 69.8 | 4.9× | 37 ms | ✅ |
+| 512 |  8.3 | 67.9 | **8.2×** | 50 ms | ✅ |
+
+Naive decoding slows as the sequence grows, because every step re-processes all
+earlier tokens. Cached decoding stays flat at about 70 tok/s. The cache costs
+**12 KiB per token** (24 layers × K,V × 2 KV heads × 64 dims × bf16). GQA
+shrinks that 7× compared with 14 full KV heads.
+
+At batch size 1 a 0.5B model on this GPU is limited by per-kernel launch
+overhead and the per-token `.item()` sync, not by compute. That's why Phase 4
+(batching) and Phase 5 (fused kernels) matter.
+
+Both the KV-cache and the server are tested. Prefill in chunks plus decoding one
+token at a time matches the full forward pass, and cached greedy decoding gives
+the same tokens as the naive loop. Streamed text joined together equals the final
+text, including emoji and CJK characters split across byte-level tokens.
+
+Bug found while smoke-testing the server: a client that disconnected mid-stream
+deadlocked the server. Starlette doesn't close a paused sync generator, so the
+generator kept holding the engine lock. Generation now runs in a worker thread
+that always finishes; the handler only reads a queue and sets a cancel flag on
+disconnect. Phase 4's scheduler loop needs the same split anyway.
+
+### Phase 3 results (measured)
+
+`python scripts/bench_paged.py --device mps --dtype bfloat16`, Qwen2.5-0.5B-Instruct, Apple M5.
+
+**Memory.** Here's how much reserved KV memory sits empty, averaged over every decode step of
+2,000 synthetic requests. Prompt and output lengths are long-tailed (log-normal), with medians of
+150 and 194 tokens:
+
+| KV-cache policy | Reserved but unused |
+|---|---|
+| Contiguous, reserve `max_seq_len` (4096) per sequence | 88.4% |
+| Contiguous, reserve `prompt + max_tokens` (1024) per sequence (Phase 2) | 62.4% |
+| **Paged, 16-token blocks (Phase 3)** | **1.6%** |
+| Paged, 8 / 32-token blocks | 0.7% / 3.2% |
+
+So the same KV memory holds about **2.6× more sequences** than reserving `prompt + max_tokens`,
+and about 8× more than reserving `max_seq_len`. The workload is synthetic; the distribution
+parameters are in the script.
+
+In a real run of 32 chat prompts with natural stopping, the paged cache peaked at 2,816 slots
+for 2,664 real tokens (95% used). A contiguous cache would have reserved 5,328 slots (50% used).
+
+**Throughput.** 32 prompts × 128 new tokens each, same work in every row:
+
+| Config | Tokens/s | vs one at a time |
+|---|---|---|
+| Phase 2 engine, one request at a time | 72.8 | 1.0× |
+| Paged, batch of 4 | 204.7 | 2.8× |
+| Paged, batch of 8 | 374.4 | 5.1× |
+| Paged, batch of 16 | 639.1 | 8.8× |
+| Paged, batch of 32 | **1,029.8** | **14.1×** |
+
+To be precise about cause: batching produces this speedup, because a decode step costs about
+the same for 1 row as for 32. Paging is what makes large batches affordable in memory, as the
+table above shows. On a 0.5B model with a 1 GiB pool, memory isn't the limit yet; it becomes
+the limit with bigger models, longer contexts and more concurrent users.
+
+**Correctness.** Physical blocks are deliberately handed out in shuffled order in the tests.
+Paged results match the contiguous cache and running each sequence alone (to 1e-5) for padded
+prefill of different-length prompts and batched decode. On the real model, batched paged
+generation gives exactly the same tokens as generating each prompt alone, and every block is
+returned to the pool afterwards.
+
+**How it works** ([nanoserve/paged.py](nanoserve/paged.py)): KV memory is one pool
+`[layer, block, 16 slots, kv_head, dim]`. Each sequence has a block table (logical block →
+physical block), and blocks are allocated as it grows and freed the moment it finishes. New
+K/V are scattered through a slot mapping (`block_table[p // 16] * 16 + p % 16`). For attention,
+this PyTorch reference version gathers each sequence's blocks into a padded tensor and masks
+the rest. vLLM's kernel reads the blocks in place without that copy; a Triton version of it is
+a Phase 5 candidate, to be tested against this one.
+
+Still missing, and coming in Phase 4: a batch is *static*. It starts together and runs until
+its longest sequence finishes, so blocks freed early sit idle instead of serving a waiting
+request. There's also no preemption yet when the pool runs out (`OutOfBlocks` is raised).
+
+### Phase 4 results (measured)
+
+`python scripts/bench_serving.py --device mps --dtype bfloat16 --rates 1 4 16`, Qwen2.5-0.5B-Instruct,
+Apple M5. Requests arrive as a Poisson process, 48 per run, with output lengths of 16–384 tokens
+(5,212 tokens in total, the same work for every system). Each request is timed from its arrival,
+so time spent queueing counts.
+
+At **16 requests/s** (heavy load):
+
+| System | Throughput | TTFT mean / p99 | Time per output token, mean | Latency mean / p99 |
+|---|---|---|---|---|
+| Sequential (Phase 2) | 66.5 tok/s | 37.4 s / 75.3 s | 14.9 ms | 39.0 s / 75.6 s |
+| Static batches ≤ 32 (Phase 3) | 232.9 tok/s | 4.32 s / 11.4 s | 31.6 ms | 7.56 s / 19.9 s |
+| **Continuous (Phase 4)** | **356.2 tok/s** | **0.06 s / 0.20 s** | 48.0 ms | **4.59 s / 13.3 s** |
+
+Across rates (throughput, tok/s / mean TTFT):
+
+| Rate | Sequential | Static | Continuous |
+|---|---|---|---|
+| 1 req/s | 73.5 / 14.3 s | 109.7 / 2.43 s | 112.4 / 0.04 s |
+| 4 req/s | 69.2 / 32.1 s | 214.0 / 3.63 s | 272.5 / 0.04 s |
+| 16 req/s | 66.5 / 37.4 s | 232.9 / 4.32 s | 356.2 / 0.06 s |
+
+How to read this:
+- **Throughput:** at 1 req/s the arrival rate caps throughput (about 108 tok/s of demand), so
+  static and continuous are about equal. The gap opens under load: 5.4× sequential and 1.5× static
+  at 16 req/s.
+- **Time to first token:** this is the biggest win. A new request joins the running batch at the
+  next step instead of waiting for the current batch (static) or every earlier request (sequential)
+  to finish. Mean TTFT drops from 4.3 s to 0.06 s, about 70× lower than static.
+- **The trade-off:** time per output token rises (14.9 → 48 ms) because each step serves a bigger
+  batch (up to 39 sequences here). That's the normal throughput-vs-per-token-latency trade-off.
+  `max_num_seqs` sets where on it the server sits.
+- **Limits of the run:** 48 requests is a short run. The p99 numbers rest on a handful of
+  requests, and the longest (384-token) outputs dominate end-to-end latency. Phase 6 repeats this
+  on an NVIDIA GPU with more requests and vLLM as a reference.
+
+**How it works:**
+- **One rule for every request** ([nanoserve/scheduler.py](nanoserve/scheduler.py)): a request is
+  "token ids, the first `num_computed` of which are in the KV-cache". Each step computes the next
+  chunk of every scheduled request. A new prompt, a decode step and a preempted request being
+  recomputed are all the same operation.
+- **Each step:** the scheduler keeps running requests going (oldest first), then admits waiting
+  requests in arrival order while there are batch slots, prefill budget and free blocks.
+- **Chunked prefill:** long prompts are split across steps (`max_prefill_tokens`), so one huge
+  prompt can't stall everyone's stream.
+- **Preemption:** when blocks run out, the newest running request is preempted. Its blocks are
+  freed and it is recomputed later, losing time but no output.
+- **The engine loop** ([nanoserve/llm_engine.py](nanoserve/llm_engine.py)) runs prefill chunks and
+  single-token decodes as two padded forward passes per step, so a 400-token prompt doesn't pad
+  dozens of 1-token decode rows. It runs on one thread that owns the model and cache; HTTP
+  handlers only add and abort requests.
+
+**Correctness** (all exact, not approximate):
+- With staggered arrivals, prompts split into 7-token chunks and a 4-sequence cap, every
+  request's tokens equal generating it alone.
+- With a pool of 12 blocks for requests needing far more, preemption is forced, and every output
+  still equals generating it alone, token for token.
+- Five concurrent HTTP clients get exactly the text each would get alone.
+- A client that disconnects mid-stream is aborted at the next step and its blocks are freed.
+  Checked on a live server: stopped after 4 of 300 tokens, 0 blocks left in use.
+
+Not done yet: prefill and decode run as two forward passes rather than one flattened
+("varlen") pass, and attention still gathers blocks into a padded tensor. A fused paged-attention
+kernel would remove both costs; that's a Phase 5 candidate.
+
+### Phase 5 results (measured on Mac; GPU numbers pending)
+
+**Speculative decoding** ([nanoserve/speculative.py](nanoserve/speculative.py)): Qwen2.5-0.5B drafts
+k tokens, and Qwen2.5-1.5B checks them in one forward pass. Greedy acceptance keeps the target's
+argmax; sampling uses rejection sampling, so the output is distributed exactly as the target's.
+`python scripts/bench_speculative.py --device mps`, 8 chat prompts, 128 tokens, Apple M5, bf16:
+
+| Config | Tokens/s | Speedup | Drafts accepted | Tokens per target pass |
+|---|---|---|---|---|
+| 1.5B alone | 30.5 | 1.00× | – | 1.00 |
+| k = 2 | 33.4 | 1.10× | 72% | 2.41 |
+| k = 3 | 32.6 | 1.07× | 66% | 2.94 |
+| k = 4 | 31.6 | 1.04× | 61% | 3.36 |
+| k = 6 | 25.4 | 0.83× | 48% | 3.79 |
+
+- **The speedup is small on this Mac, and that is expected.** The draft costs about 47% of a target
+  step, because at batch size 1 on MPS both models are bound by kernel-launch overhead, not by their
+  size. A speedup needs a draft that is much cheaper per token than the target. Each target pass does
+  yield 2.4–3.8 tokens, so the algorithm is working; the hardware regime is what limits it. A first
+  run measured up to 1.22× (at k = 4), so MPS timing also varies run to run.
+- **Exactness:** in float32 all 8 outputs are identical to the 1.5B model alone. In bf16, 4 of 8
+  diverge, each at an exact near-tie (top-2 logit gap 0 to 0.125, the bf16 rounding step there):
+  verifying 5 tokens in one pass rounds differently from decoding them one at a time. Tests cover
+  greedy equality for k = 1–7 with a deliberately bad draft, 100% acceptance for a perfect draft, and
+  a 40,000-sample check that rejection sampling reproduces the target distribution.
+
+**Weight-only quantization** ([nanoserve/quantize.py](nanoserve/quantize.py)): INT8 per output row,
+and INT4 in groups of 128 or 32 with a scale and zero point per group, two weights per byte.
+Embedding and lm_head stay in bf16. `python scripts/eval_quant.py --device mps`, Qwen2.5-0.5B,
+WikiText-2 test, 65,536 tokens:
+
+| Config | Weights (decoder) | Perplexity | Δ | Top-1 same as bf16 | KL vs bf16 | Decode tok/s |
+|---|---|---|---|---|---|---|
+| bf16 | 942 MB (683) | 16.28 | – | 100% | 0 | 52.7 |
+| **INT8** | 602 MB (342) | 16.23 | −0.06 | 96.2% | 0.006 | 52.1 |
+| INT4 g128, symmetric | 441 MB (181) | 22.87 | +6.58 | 70.7% | 0.357 | 4.0 |
+| INT4 g128 | 441 MB (181) | 19.66 | +3.38 | 76.6% | 0.217 | 4.4 |
+| INT4 g32 | 473 MB (213) | 18.38 | +2.10 | 82.1% | 0.128 | 4.0 |
+
+Same eval on **Qwen2.5-1.5B** (32,768 tokens):
+
+| Config | Weights (decoder) | Perplexity | Δ | Top-1 same as bf16 | KL vs bf16 | Decode tok/s |
+|---|---|---|---|---|---|---|
+| bf16 | 2,944 MB (2,499) | 10.80 | – | 100% | 0 | 33.2 |
+| **INT8** | 1,696 MB (1,251) | 10.82 | +0.02 | 93.2% | 0.031 | **45.7 (1.38×)** |
+| INT4 g128, symmetric | 1,109 MB (664) | 13.30 | +2.50 | 76.9% | 0.242 | 1.4 |
+| INT4 g128 | 1,109 MB (664) | 12.36 | +1.56 | 79.1% | 0.197 | 1.5 |
+| INT4 g32 | 1,226 MB (781) | 12.11 | +1.31 | 81.5% | 0.173 | 1.5 |
+
+- **INT8 is the clear win:** half the decoder memory with no measurable quality loss, at the same
+  speed. It uses PyTorch's fused INT8 weight-only matmul, which is 1.9× faster than a bf16 matmul in
+  isolation (35.8 vs 67.5 µs). On 0.5B the end-to-end speed is unchanged, because a model that small
+  is launch-bound at batch 1. **On 1.5B, INT8 decodes 1.38× faster than bf16** (45.7 vs 33.2 tok/s):
+  the bigger model is bound by memory bandwidth, so reading half the bytes shows up end to end.
+- **INT4 with round-to-nearest hurts small models, and smaller ones more:** the best INT4 config
+  costs +2.10 perplexity on 0.5B but +1.31 on 1.5B, consistent with larger models being more robust.
+  Adding a zero point (asymmetric) cuts the loss by 35–50% compared with symmetric, and smaller groups
+  help further. GPTQ or AWQ would close more of the gap.
+- **INT4 is slow here:** it dequantizes the whole weight before each matmul. Only a fused INT4 kernel
+  (Triton, on NVIDIA) makes it fast.
+
+**Triton kernel** ([nanoserve/kernels/rmsnorm.py](nanoserve/kernels/rmsnorm.py)): a fused
+residual-add + RMSNorm. It replaces about 7 eager kernel launches with one that reads each row once,
+with rounding matched to the PyTorch path, and it switches on with `kernels.enable_triton()` for CUDA
+tensors. **Triton doesn't run on macOS, so this kernel has not been executed yet.** Its 31 GPU tests
+(bit-exact residual, normalized output within 1 ulp, whole-model logits unchanged) and its benchmark
+(`scripts/bench_triton.py`: eager vs `torch.compile` vs Triton, plus end-to-end decode) run in
+`scripts/run_gpu.sh`.
+
+## Running on an NVIDIA GPU (Phase 5 kernel, Phase 6 numbers)
+
+In Colab: **Runtime → Change runtime type → T4 GPU**, upload this folder, then run:
+
+```bash
+cd nanoserve && bash scripts/run_gpu.sh
+```
+
+It runs every test (including the Triton ones) and every benchmark with `--device cuda`, using bf16
+on Ampere and newer GPUs and fp16 on a T4. Results go to `results/*.json`, named by device.
+
+## Serving
+
+```bash
+.venv/bin/python -m nanoserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8000
+```
+
+```bash
+curl -N localhost:8000/generate -H 'content-type: application/json' -d '{"messages": [{"role": "user", "content": "Explain a KV-cache in one sentence."}], "max_tokens": 100}'
+```
+
+`POST /generate` takes `prompt` (raw text) or `messages` (rendered with the
+model's own chat template), plus `max_tokens`, `temperature` (0 = greedy),
+`top_k`, `top_p`, `seed` and `stream`. Streaming responses are SSE events
+`{"text", "token_id"}`, then `{"done", "finish_reason", "usage", "timings"}`
+(TTFT, decode tok/s), then `[DONE]`. `GET /health` reports the model and device.
+Requests are continuously batched, so concurrent clients share every forward pass.
+`GET /stats` shows the live batch: running and waiting requests, KV blocks in use, preemptions.
+Server options include `--kv-memory-gib` (KV pool size) and `--max-num-seqs` (largest batch).
+
+## Layout
+
+```
+nanoserve/
+  config.py   ModelConfig parsed from HF config.json (llama, qwen2; llama3 RoPE scaling)
+  model.py    RMSNorm, RoPE, GQA attention, SwiGLU, decoder, contiguous KVCache, naive generate
+  loader.py   safetensors -> our module names (explicit mapping), meta-device init
+  tokenizer.py  `tokenizers` + Jinja chat templates, incremental (UTF-8 safe) detokenizer
+  sampling.py greedy / temperature / top-k / top-p
+  engine.py   prefill + decode loop, stop tokens, cancellation, TTFT and tok/s stats
+  paged.py    BlockAllocator, PagedKVCache: block tables, slot mapping, gather + mask
+  batch.py    PagedEngine: static batches on the paged cache, blocks freed per sequence
+  scheduler.py  continuous batching policy: admission, chunked prefill, preemption (no tensors)
+  llm_engine.py LLMEngine: runs the schedule each step, streams tokens, background thread
+  speculative.py  draft-then-verify decoding, greedy and rejection sampling
+  quantize.py INT8 per-channel / INT4 group-wise weight-only, QuantLinear, fused INT8 matmul
+  kernels/    Triton fused add+RMSNorm (CUDA only; PyTorch fallback everywhere else)
+  server.py   FastAPI: /health, /stats, /generate (SSE streaming or JSON), on LLMEngine
+  device.py   cuda > mps > cpu
+scripts/
+  check_parity.py   logits + greedy-generation comparison against HF
+  bench_kvcache.py  naive vs KV-cached generation speed
+  bench_paged.py    KV memory waste by policy; batched throughput on the paged cache
+  bench_serving.py  Poisson arrivals: sequential vs static vs continuous batching
+  bench_speculative.py  0.5B draft + 1.5B target vs 1.5B alone, k sweep
+  eval_quant.py     memory, WikiText-2 perplexity, agreement with bf16, decode speed
+  bench_triton.py   Triton kernel vs eager / torch.compile, end-to-end (GPU only)
+  run_gpu.sh        every test and benchmark on an NVIDIA GPU
+tests/
+  test_model.py     attention vs SDPA, RoPE properties, causality, tied weights, HF parity
+  test_engine.py    cache == full forward, sampling, streaming text, SSE server, cancellation
+  test_paged.py     allocator, scattered blocks == contiguous, padded batches, batched == alone
+  test_continuous.py  staggered arrivals, chunked prefill, forced preemption, abort, threads == alone
+  test_speculative.py greedy == target alone, perfect draft, rejection-sampling distribution
+  test_quantize.py    pack/unpack, error bounds, asymmetric vs symmetric, fused == dequant
+  test_triton.py      kernel vs reference, whole model with kernel on/off (GPU only)
+```
+
+## Setup
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install torch safetensors huggingface_hub tokenizers jinja2 fastapi uvicorn transformers pytest httpx
+.venv/bin/python -m pytest -q
+.venv/bin/python scripts/check_parity.py --model Qwen/Qwen2.5-0.5B-Instruct
+```
+
+## Hardware plan
+
+Phases 1–4 and 7 run on a Mac (CPU/MPS). Triton and vLLM need an NVIDIA GPU, so
+Phase 5's kernel and all of Phase 6's headline benchmarks should run on a free
+Colab/Kaggle T4 or a rented GPU. Resume numbers should come from those runs only.

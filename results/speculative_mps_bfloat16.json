@@ -1,0 +1,51 @@
+{
+  "target": "Qwen/Qwen2.5-1.5B-Instruct",
+  "draft": "Qwen/Qwen2.5-0.5B-Instruct",
+  "device": "mps",
+  "dtype": "bfloat16",
+  "target_ms_per_token": 34.627720046870536,
+  "draft_ms_per_token": 16.22281770313805,
+  "rows": [
+    {
+      "config": "target alone",
+      "tok_s": 30.471704460150214,
+      "speedup": 1.0
+    },
+    {
+      "config": "spec k=2",
+      "k": 2,
+      "tok_s": 33.388681704329414,
+      "speedup": 1.0957274066501241,
+      "acceptance_rate": 0.7188295165394402,
+      "tokens_per_target_pass": 2.409090909090909,
+      "identical_outputs": "4/8"
+    },
+    {
+      "config": "spec k=3",
+      "k": 3,
+      "tok_s": 32.562081045330444,
+      "speedup": 1.068600579528262,
+      "acceptance_rate": 0.6597724922440538,
+      "tokens_per_target_pass": 2.9353846153846153,
+      "identical_outputs": "4/8"
+    },
+    {
+      "config": "spec k=4",
+      "k": 4,
+      "tok_s": 31.646977938275338,
+      "speedup": 1.0385693383073502,
+      "acceptance_rate": 0.6085790884718498,
+      "tokens_per_target_pass": 3.359154929577465,
+      "identical_outputs": "4/8"
+    },
+    {
+      "config": "spec k=6",
+      "k": 6,
+      "tok_s": 25.416586325399347,
+      "speedup": 0.8341045168194721,
+      "acceptance_rate": 0.4834123222748815,
+      "tokens_per_target_pass": 3.7857142857142856,
+      "identical_outputs": "4/8"
+    }
+  ]
+}

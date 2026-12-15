@@ -1,0 +1,59 @@
+{
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "device": "mps",
+  "dtype": "bfloat16",
+  "eval_tokens": 32736,
+  "window": 1024,
+  "rows": [
+    {
+      "config": "bf16",
+      "weight_bytes": 3087428608,
+      "decoder_bytes": 2620678144,
+      "embedding_bytes": 466750464,
+      "perplexity": 10.800819058335358,
+      "top1_agreement": 1.0,
+      "kl_vs_bf16": 0.0,
+      "decode_tok_s": 33.240910910597286
+    },
+    {
+      "config": "int8",
+      "weight_bytes": 1778523136,
+      "decoder_bytes": 1311772672,
+      "embedding_bytes": 466750464,
+      "perplexity": 10.81933284885297,
+      "top1_agreement": 0.9317265395894428,
+      "kl_vs_bf16": 0.031082764165958468,
+      "decode_tok_s": 45.66749284395273
+    },
+    {
+      "config": "int4-g128-sym",
+      "weight_bytes": 1163078656,
+      "decoder_bytes": 696328192,
+      "embedding_bytes": 466750464,
+      "perplexity": 13.30198111229227,
+      "top1_agreement": 0.7694586999022482,
+      "kl_vs_bf16": 0.2418252678327663,
+      "decode_tok_s": 1.4305872446932266
+    },
+    {
+      "config": "int4-g128",
+      "weight_bytes": 1163078656,
+      "decoder_bytes": 696328192,
+      "embedding_bytes": 466750464,
+      "perplexity": 12.356050283502741,
+      "top1_agreement": 0.790628054740958,
+      "kl_vs_bf16": 0.1971981485801242,
+      "decode_tok_s": 1.5063899797810392
+    },
+    {
+      "config": "int4-g32",
+      "weight_bytes": 1285909504,
+      "decoder_bytes": 819159040,
+      "embedding_bytes": 466750464,
+      "perplexity": 12.113780260193058,
+      "top1_agreement": 0.8147299608993157,
+      "kl_vs_bf16": 0.17305558517881153,
+      "decode_tok_s": 1.4979506791410246
+    }
+  ]
+}

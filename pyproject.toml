@@ -1,0 +1,24 @@
+[project]
+name = "nanoserve"
+version = "0.1.0"
+description = "A small, from-scratch LLM inference engine: paged KV-cache, continuous batching, speculative decoding."
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "safetensors",
+    "huggingface_hub",
+    "tokenizers",
+    "jinja2",  # chat templates
+]
+
+[project.optional-dependencies]
+# transformers is only used as a reference to check our outputs against, never inside the engine.
+dev = ["transformers", "pytest", "httpx"]
+serve = ["fastapi", "uvicorn"]
+gpu = ["triton"]
+
+[tool.setuptools]
+packages = ["nanoserve"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
