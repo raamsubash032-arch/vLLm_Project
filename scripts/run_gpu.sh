@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run the whole test suite and every benchmark on an NVIDIA GPU (Colab, Kaggle, or a rented box).
 #
-#   In Colab: Runtime -> Change runtime type -> T4 GPU, upload this project folder (or git clone it), then
-#     !cd nanoserve && bash scripts/run_gpu.sh
+#   In Colab: Runtime -> Change runtime type -> T4 GPU, then in a cell:
+#     !git clone https://github.com/raamsubash032-arch/vLLm_Project.git && cd vLLm_Project && bash scripts/run_gpu.sh
 #
 # Results land in results/*.json, named by device. Nothing here needs a Hugging Face token.
 set -euo pipefail

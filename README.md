@@ -262,14 +262,22 @@ tensors. **Triton doesn't run on macOS, so this kernel has not been executed yet
 
 ## Running on an NVIDIA GPU (Phase 5 kernel, Phase 6 numbers)
 
-In Colab: **Runtime → Change runtime type → T4 GPU**, upload this folder, then run:
+In Colab, pick **Runtime → Change runtime type → T4 GPU**, then run this in a cell:
 
 ```bash
-cd nanoserve && bash scripts/run_gpu.sh
+!git clone https://github.com/raamsubash032-arch/vLLm_Project.git && cd vLLm_Project && bash scripts/run_gpu.sh
 ```
 
 It runs every test (including the Triton ones) and every benchmark with `--device cuda`, using bf16
-on Ampere and newer GPUs and fp16 on a T4. Results go to `results/*.json`, named by device.
+on Ampere and newer GPUs and fp16 on a T4. Results go to `vLLm_Project/results/*.json`, named by
+device. To bring them back, zip and download them from another cell:
+
+```python
+!cd vLLm_Project && zip -r results.zip results
+from google.colab import files; files.download("vLLm_Project/results.zip")
+```
+
+On Kaggle or a rented GPU box, the same `git clone ... && bash scripts/run_gpu.sh` works from a shell.
 
 ## Serving
 
