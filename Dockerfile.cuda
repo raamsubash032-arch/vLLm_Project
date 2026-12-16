@@ -1,0 +1,25 @@
+# nanoserve, NVIDIA GPU image (PyTorch with CUDA and Triton preinstalled).
+#
+#   docker build -f Dockerfile.cuda -t nanoserve:cuda .
+#   docker run --gpus all -p 8000:8000 -v hf-cache:/models nanoserve:cuda
+#
+# Needs the NVIDIA Container Toolkit on the host. bf16 needs an Ampere or newer GPU;
+# on a T4 pass `--dtype float16` after the image name.
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 HF_HOME=/models
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY nanoserve ./nanoserve
+RUN pip install ".[serve]"
+
+RUN useradd --create-home --uid 1000 app && mkdir -p /models && chown app /models
+USER app
+VOLUME /models
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"
+
+ENTRYPOINT ["python", "-m", "nanoserve.server", "--host", "0.0.0.0", "--port", "8000", "--device", "cuda"]
+CMD ["--model", "Qwen/Qwen2.5-1.5B-Instruct", "--dtype", "bfloat16", "--triton", "--kv-memory-gib", "4", "--served-model-name", "nanoserve"]

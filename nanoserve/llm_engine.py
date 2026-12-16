@@ -46,6 +46,7 @@ class StepStats:
     blocks_used: int
     tokens_stored: int
     duration_s: float
+    generated_total: int = 0  # cumulative tokens generated, for throughput over a window
 
 
 class LLMEngine:
@@ -72,6 +73,7 @@ class LLMEngine:
         self._stop = False
         self.history: deque[StepStats] = deque(maxlen=2000)  # recent steps, for /stats and the dashboard
         self.total_generated = 0
+        self.total_steps = 0
 
     @classmethod
     def from_pretrained(cls, model_name: str, device, dtype=torch.bfloat16, max_seq_len: int = 4096, **kw):
@@ -147,13 +149,38 @@ class LLMEngine:
             self.step()
         return [results[r.id] for r in reqs]
 
-    def stats(self) -> dict:
+    def stats(self, window_s: float = 2.0) -> dict:
+        """A snapshot for /stats and the dashboard. Called from HTTP threads: it only reads,
+        and copies lists first, so a step running concurrently can't break it."""
         s = self.scheduler
+        now = time.perf_counter()
+        hist = list(self.history)
+        recent = [h for h in hist if h.t >= now - self._t0 - window_s]
+        if recent:
+            # Tokens generated in the window, over the window (idle time counts, so it falls to 0 when idle).
+            before = [h for h in hist if h.t < recent[0].t]
+            start_total = before[-1].generated_total if before else 0
+            tok_s = (recent[-1].generated_total - start_total) / window_s
+            step_ms = 1000 * sum(h.duration_s for h in recent) / len(recent)
+        else:
+            tok_s, step_ms = 0.0, 0.0
+        running, waiting = list(s.running), list(s.waiting)
+
+        def describe(r, state):
+            return {"id": r.id, "state": state, "prompt_tokens": len(r.prompt_ids),
+                    "generated": len(r.output_ids), "max_tokens": r.params.max_tokens,
+                    "preemptions": r.preemptions, "age_s": round(now - r.arrival, 2)}
+
         return {
-            "running": len(s.running), "waiting": len(s.waiting),
+            "model": self.model_name, "uptime_s": round(now - self._t0, 1),
+            "running": len(running), "waiting": len(waiting),
+            "max_num_seqs": s.config.max_num_seqs,
             "kv_blocks_total": self.cache.num_blocks, "kv_blocks_used": self.cache.allocated_blocks(),
             "kv_tokens_stored": self.cache.used_tokens(), "block_size": self.cache.block_size,
             "preemptions": s.num_preemptions, "tokens_generated": self.total_generated,
+            "tokens_per_s": round(tok_s, 1), "step_ms": round(step_ms, 2), "steps": self.total_steps,
+            "requests": [describe(r, "running") for r in running[:64]]
+                        + [describe(r, "waiting") for r in waiting[:64]],
         }
 
     # ------------------------------------------------------------------ the loop (engine thread)
@@ -206,7 +233,8 @@ class LLMEngine:
             t=now - self._t0, running=len(self.scheduler.running), waiting=len(self.scheduler.waiting),
             prefill_tokens=sum(c.num_tokens for c in prefill), decode_tokens=len(decode),
             blocks_used=self.cache.allocated_blocks(), tokens_stored=self.cache.used_tokens(),
-            duration_s=now - t_start))
+            duration_s=now - t_start, generated_total=self.total_generated))
+        self.total_steps += 1
         return True
 
     def _run_group(self, group: list[ScheduledChunk]) -> None:

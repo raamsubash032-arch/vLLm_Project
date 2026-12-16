@@ -18,7 +18,7 @@ itself imports nothing from it.
 | 4 | Continuous batching scheduler | ✅ done, 5.4× sequential, 1.5× static; TTFT 4.3 s → 0.06 s |
 | 5 | Speculative decoding, INT8/INT4 quantization, fused Triton kernel | ✅ built and tested on Mac; Triton kernel and GPU numbers pending a GPU run |
 | 6 | Benchmarks vs HF and vLLM: throughput, TTFT, p99; perplexity after quantization | ⏭ next, needs NVIDIA GPU (`scripts/run_gpu.sh`) |
-| 7 | Live dashboard, OpenAI-compatible API, Docker image | |
+| 7 | Live dashboard, OpenAI-compatible API, Docker image | ✅ done (Docker images written, not yet built) |
 
 ### Phase 1 results (measured)
 
@@ -279,24 +279,95 @@ from google.colab import files; files.download("vLLm_Project/results.zip")
 
 On Kaggle or a rented GPU box, the same `git clone ... && bash scripts/run_gpu.sh` works from a shell.
 
-## Serving
+## Serving (Phase 7)
 
 ```bash
-.venv/bin/python -m nanoserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8000
+.venv/bin/python -m nanoserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8000 --served-model-name nanoserve
+```
+
+Then open **http://localhost:8000/dashboard**.
+
+### OpenAI-compatible API
+
+Any OpenAI client works unchanged ([nanoserve/openai_api.py](nanoserve/openai_api.py)):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
+for chunk in client.chat.completions.create(
+        model="nanoserve", stream=True,
+        messages=[{"role": "user", "content": "Explain a KV-cache in one sentence."}]):
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+- **Routes:** `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/completions`, each streaming
+  or not.
+- **Wire format:** the same as OpenAI's: role and content `delta` chunks, `finish_reason`, `usage`,
+  `stream_options.include_usage`, and errors as `{"error": {message, type, param, code}}`.
+- **Parameters:** `max_tokens` or `max_completion_tokens`, `temperature` (default 1.0, as in
+  OpenAI), `top_p`, `seed` and `stop` (up to 4 strings). `top_k` is accepted as an extension, as
+  vLLM does.
+- **Stop strings:** these can arrive split across tokens, so text that might be the start of one is
+  held back until it either completes the stop or can't.
+- **Rejected, not ignored:** what the engine can't honour (`n > 1`, `logprobs`, presence or frequency
+  penalties, tools) returns a 400 instead of being silently dropped.
+- **Tested with the official `openai` client:** streamed text equals the non-streamed text, which
+  equals the engine's own output. The tests also cover stop strings (streamed and not), seeded
+  reproducibility, the legacy completions endpoint and the error format.
+
+### Live dashboard
+
+![nanoserve dashboard under load](docs/dashboard.png)
+
+`/dashboard` is a single HTML page served by the engine itself, with no build step and no external
+scripts. It polls `/stats` 4 times a second and shows:
+- running and waiting requests;
+- throughput, step time, and KV blocks in use;
+- a table of every request in the engine, with its progress and preemptions;
+- a **load generator** that sends a burst of streaming chat requests through the OpenAI API, so you
+  can watch requests join and leave the batch.
+
+The screenshot is a real run: 40 concurrent streaming requests from the `openai` client, peaking at
+35 running in one batch and 826 tokens/s on the M5 GPU. The mean time to first token was 0.64 s, and
+every KV block was returned afterwards.
+
+### Docker
+
+```bash
+docker build -t nanoserve .
 ```
 
 ```bash
-curl -N localhost:8000/generate -H 'content-type: application/json' -d '{"messages": [{"role": "user", "content": "Explain a KV-cache in one sentence."}], "max_tokens": 100}'
+docker run -p 8000:8000 -v hf-cache:/models nanoserve
 ```
 
-`POST /generate` takes `prompt` (raw text) or `messages` (rendered with the
-model's own chat template), plus `max_tokens`, `temperature` (0 = greedy),
-`top_k`, `top_p`, `seed` and `stream`. Streaming responses are SSE events
-`{"text", "token_id"}`, then `{"done", "finish_reason", "usage", "timings"}`
-(TTFT, decode tok/s), then `[DONE]`. `GET /health` reports the model and device.
-Requests are continuously batched, so concurrent clients share every forward pass.
-`GET /stats` shows the live batch: running and waiting requests, KV blocks in use, preemptions.
-Server options include `--kv-memory-gib` (KV pool size) and `--max-num-seqs` (largest batch).
+That's the CPU image, with Qwen2.5-0.5B by default. For NVIDIA GPUs, which use 1.5B in bf16, the
+Triton kernel and a 4 GiB KV pool by default:
+
+```bash
+docker build -f Dockerfile.cuda -t nanoserve:cuda .
+```
+
+```bash
+docker run --gpus all -p 8000:8000 -v hf-cache:/models nanoserve:cuda
+```
+
+Weights download into the `/models` volume on first start and are reused after. Arguments after the
+image name replace the defaults, for example `--model Qwen/Qwen2.5-1.5B-Instruct --dtype float16`.
+Both images run as a non-root user and have a health check on `/health`. **Neither has been built
+yet:** Docker Desktop wasn't running on the development machine.
+
+### Native API
+
+`POST /generate` is the engine's own simpler API, from Phase 2. It takes `prompt` (raw text) or
+`messages` (rendered with the model's chat template), plus `max_tokens`, `temperature` (0 = greedy),
+`top_k`, `top_p`, `seed` and `stream`. Streaming responses are SSE events `{"text", "token_id"}`,
+then `{"done", "finish_reason", "usage", "timings"}`, then `[DONE]`. `GET /health` reports the model
+and device, and `GET /stats` is the JSON behind the dashboard.
+
+**Server options:** `--kv-memory-gib` (KV pool size), `--max-num-seqs` (largest batch),
+`--served-model-name` (the id `/v1/models` reports) and `--triton` (fused kernels, CUDA only).
 
 ## Layout
 
@@ -315,7 +386,9 @@ nanoserve/
   speculative.py  draft-then-verify decoding, greedy and rejection sampling
   quantize.py INT8 per-channel / INT4 group-wise weight-only, QuantLinear, fused INT8 matmul
   kernels/    Triton fused add+RMSNorm (CUDA only; PyTorch fallback everywhere else)
-  server.py   FastAPI: /health, /stats, /generate (SSE streaming or JSON), on LLMEngine
+  server.py   FastAPI app: /health, /stats, /dashboard, /generate, and the /v1 routes
+  openai_api.py OpenAI-compatible /v1/chat/completions, /v1/completions, /v1/models; stop strings
+  static/dashboard.html  live dashboard (plain HTML + canvas, polls /stats)
   device.py   cuda > mps > cpu
 scripts/
   check_parity.py   logits + greedy-generation comparison against HF
@@ -334,6 +407,8 @@ tests/
   test_speculative.py greedy == target alone, perfect draft, rejection-sampling distribution
   test_quantize.py    pack/unpack, error bounds, asymmetric vs symmetric, fused == dequant
   test_triton.py      kernel vs reference, whole model with kernel on/off (GPU only)
+  test_openai_api.py  official openai client: chat, completions, streaming, stop, seed, errors
+Dockerfile, Dockerfile.cuda  CPU and NVIDIA images
 ```
 
 ## Setup

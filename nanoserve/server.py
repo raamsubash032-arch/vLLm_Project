@@ -15,8 +15,11 @@ line followed by a blank line. Streaming events look like
     data: [DONE]
 
 Requests are continuously batched (Phase 4): concurrent clients share each
-forward pass. GET /stats shows the live batch. Phase 7 adds the
-OpenAI-compatible routes (/v1/chat/completions).
+forward pass. Also served:
+
+    /v1/chat/completions, /v1/completions, /v1/models   OpenAI-compatible API (openai_api.py)
+    /dashboard                                          live view of the engine
+    /stats                                              the numbers behind the dashboard
 """
 
 from __future__ import annotations
@@ -24,16 +27,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from pathlib import Path
 from typing import Literal
 
 import torch
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from nanoserve.device import best_device
 from nanoserve.engine import GenerationResult, StreamEvent
 from nanoserve.llm_engine import LLMEngine
+from nanoserve.openai_api import register_openai_routes
 from nanoserve.sampling import SamplingParams
 
 
@@ -67,9 +72,22 @@ def sse(obj) -> str:
     return f"data: {obj if isinstance(obj, str) else json.dumps(obj)}\n\n"
 
 
-def create_app(engine: LLMEngine) -> FastAPI:
+DASHBOARD = Path(__file__).parent / "static" / "dashboard.html"
+
+
+def create_app(engine: LLMEngine, served_model_name: str | None = None) -> FastAPI:
     """The engine must already be running (engine.start()): it batches all requests together."""
-    app = FastAPI(title="nanoserve", version="0.4.0")
+    app = FastAPI(title="nanoserve", version="0.7.0")
+    register_openai_routes(app, engine, served_model_name)
+
+    @app.get("/", include_in_schema=False)
+    def root():
+        return RedirectResponse("/dashboard")
+
+    @app.get("/dashboard", include_in_schema=False)
+    def dashboard():
+        """Live view of the engine: batch, queue, KV memory, throughput, and a load generator."""
+        return FileResponse(DASHBOARD, media_type="text/html")
 
     @app.get("/health")
     def health():
@@ -149,17 +167,23 @@ def main() -> None:
     ap.add_argument("--max-seq-len", type=int, default=4096)
     ap.add_argument("--kv-memory-gib", type=float, default=1.0, help="KV-cache pool size")
     ap.add_argument("--max-num-seqs", type=int, default=64, help="largest running batch")
+    ap.add_argument("--served-model-name", default=None, help="model id reported by /v1/models")
+    ap.add_argument("--triton", action="store_true", help="use the fused Triton kernels (CUDA only)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()
 
+    if args.triton:
+        from nanoserve import kernels
+
+        kernels.enable_triton(True)
     engine = LLMEngine.from_pretrained(
         args.model, args.device or best_device(), getattr(torch, args.dtype), args.max_seq_len,
         kv_budget_bytes=int(args.kv_memory_gib * 2**30))
     engine.scheduler.config.max_num_seqs = args.max_num_seqs
     engine.start()
     try:
-        uvicorn.run(create_app(engine), host=args.host, port=args.port)
+        uvicorn.run(create_app(engine, args.served_model_name), host=args.host, port=args.port)
     finally:
         engine.shutdown()
 
