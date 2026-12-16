@@ -12,7 +12,7 @@ and errors as {"error": {"message", "type", "param", "code"}}.
 
 Supported parameters: max_tokens / max_completion_tokens, temperature (default
 1.0, as in OpenAI), top_p, seed, stop (strings), stream, stream_options, plus
-`top_k` as an extension (as vLLM does). Parameters the engine can't honour
+`top_k` and `ignore_eos` as extensions (as vLLM does). Parameters the engine can't honour
 (n > 1, logprobs, non-zero presence/frequency penalties, tools) are rejected
 with a 400 rather than silently ignored.
 """
@@ -77,7 +77,8 @@ class _SamplingFields(BaseModel):
     max_completion_tokens: int | None = Field(None, ge=1)
     temperature: float = Field(1.0, ge=0, le=2)
     top_p: float = Field(1.0, gt=0, le=1)
-    top_k: int = Field(0, ge=0)  # extension
+    top_k: int = Field(0, ge=0)  # extension, as in vLLM
+    ignore_eos: bool = False  # extension, as in vLLM: generate exactly max_tokens (benchmarks)
     seed: int | None = None
     stop: str | list[str] | None = None
     stream: bool = False
@@ -114,7 +115,7 @@ class _SamplingFields(BaseModel):
             raise APIError(f"prompt ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the "
                            f"context window ({max_seq_len})", param="max_tokens", code="context_length_exceeded")
         return SamplingParams(max_tokens=max_tokens, temperature=self.temperature, top_p=self.top_p,
-                              top_k=self.top_k, seed=self.seed)
+                              top_k=self.top_k, seed=self.seed, ignore_eos=self.ignore_eos)
 
     def include_usage(self) -> bool:
         return bool((self.stream_options or {}).get("include_usage"))

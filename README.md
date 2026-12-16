@@ -17,7 +17,7 @@ itself imports nothing from it.
 | 3 | Paged attention (block table, fixed-size KV blocks) | ✅ done, KV waste 62% → 1.6% |
 | 4 | Continuous batching scheduler | ✅ done, 5.4× sequential, 1.5× static; TTFT 4.3 s → 0.06 s |
 | 5 | Speculative decoding, INT8/INT4 quantization, fused Triton kernel | ✅ built and tested on Mac; Triton kernel and GPU numbers pending a GPU run |
-| 6 | Benchmarks vs HF and vLLM: throughput, TTFT, p99; perplexity after quantization | ⏭ next, needs NVIDIA GPU (`scripts/run_gpu.sh`) |
+| 6 | Benchmarks vs HF and vLLM: throughput, TTFT, p99; accuracy after quantization | 🟡 accuracy eval done; head-to-head benchmark written and smoke-tested, numbers pending a GPU run |
 | 7 | Live dashboard, OpenAI-compatible API, Docker image | ✅ done (Docker images written, not yet built) |
 
 ### Phase 1 results (measured)
@@ -235,7 +235,7 @@ Same eval on **Qwen2.5-1.5B** (32,768 tokens):
 | Config | Weights (decoder) | Perplexity | Δ | Top-1 same as bf16 | KL vs bf16 | Decode tok/s |
 |---|---|---|---|---|---|---|
 | bf16 | 2,944 MB (2,499) | 10.80 | – | 100% | 0 | 33.2 |
-| **INT8** | 1,696 MB (1,251) | 10.82 | +0.02 | 93.2% | 0.031 | **45.7 (1.38×)** |
+| **INT8** | 1,696 MB (1,251) | 10.82 | +0.02 | 93.2% | 0.031 | **45.7 (1.37×)** |
 | INT4 g128, symmetric | 1,109 MB (664) | 13.30 | +2.50 | 76.9% | 0.242 | 1.4 |
 | INT4 g128 | 1,109 MB (664) | 12.36 | +1.56 | 79.1% | 0.197 | 1.5 |
 | INT4 g32 | 1,226 MB (781) | 12.11 | +1.31 | 81.5% | 0.173 | 1.5 |
@@ -243,12 +243,13 @@ Same eval on **Qwen2.5-1.5B** (32,768 tokens):
 - **INT8 is the clear win:** half the decoder memory with no measurable quality loss, at the same
   speed. It uses PyTorch's fused INT8 weight-only matmul, which is 1.9× faster than a bf16 matmul in
   isolation (35.8 vs 67.5 µs). On 0.5B the end-to-end speed is unchanged, because a model that small
-  is launch-bound at batch 1. **On 1.5B, INT8 decodes 1.38× faster than bf16** (45.7 vs 33.2 tok/s):
+  is launch-bound at batch 1. **On 1.5B, INT8 decodes 1.37× faster than bf16** (45.7 vs 33.2 tok/s):
   the bigger model is bound by memory bandwidth, so reading half the bytes shows up end to end.
 - **INT4 with round-to-nearest hurts small models, and smaller ones more:** the best INT4 config
   costs +2.10 perplexity on 0.5B but +1.31 on 1.5B, consistent with larger models being more robust.
   Adding a zero point (asymmetric) cuts the loss by 35–50% compared with symmetric, and smaller groups
-  help further. GPTQ or AWQ would close more of the gap.
+  help further on perplexity, though the Phase 6 accuracy eval below disagrees about the zero point.
+  GPTQ or AWQ would close more of the gap.
 - **INT4 is slow here:** it dequantizes the whole weight before each matmul. Only a fused INT4 kernel
   (Triton, on NVIDIA) makes it fast.
 
@@ -260,6 +261,48 @@ tensors. **Triton doesn't run on macOS, so this kernel has not been executed yet
 (`scripts/bench_triton.py`: eager vs `torch.compile` vs Triton, plus end-to-end decode) run in
 `scripts/run_gpu.sh`.
 
+### Phase 6 results (accuracy measured on Mac; head-to-head pending a GPU run)
+
+**Accuracy beyond perplexity** ([scripts/eval_accuracy.py](scripts/eval_accuracy.py)): all 2,376
+ARC-Easy test questions, zero-shot, scored by log-likelihood of each answer choice (`acc_norm`
+normalizes by answer length). Quantized weights are dequantized into plain linears (`fake_quantize`),
+which a test checks gives the same weights as the QuantLinear path used for perplexity. Δ is paired
+against bf16, with a 95% CI.
+
+| Qwen2.5-1.5B | acc | acc_norm | Δacc_norm vs bf16 | same pick as bf16 | perplexity Δ (Phase 5) |
+|---|---|---|---|---|---|
+| bf16 | 76.5% | 76.1% | – | – | – |
+| INT8 | 76.4% | 75.9% | −0.3 ± 0.6 pts | 97.3% | +0.02 |
+| INT4 g128, symmetric | 72.9% | 69.3% | −6.8 ± 1.5 pts | 82.7% | +2.50 |
+| INT4 g128 | 67.4% | 64.0% | **−12.2 ± 1.7 pts** | 77.6% | +1.56 |
+| INT4 g32 | 72.5% | 71.8% | −4.3 ± 1.3 pts | 87.7% | +1.31 |
+
+| Qwen2.5-0.5B | acc | acc_norm | Δacc_norm vs bf16 | same pick as bf16 |
+|---|---|---|---|---|
+| bf16 | 65.8% | 59.3% | – | – |
+| INT8 | 66.0% | 59.3% | +0.0 ± 0.6 pts | 97.1% |
+| INT4 g128, symmetric | 63.3% | 61.1% | +1.7 ± 1.7 pts | 76.6% |
+| INT4 g128 | 62.0% | 59.0% | −0.4 ± 1.4 pts | 82.6% |
+| INT4 g32 | 64.9% | 57.8% | −1.6 ± 1.4 pts | 85.3% |
+
+- **INT8 is free:** no measurable accuracy change on either model, and 97% of answers are identical.
+- **Round-to-nearest INT4 costs real accuracy on 1.5B:** 4.3 points at best (group size 32).
+- **Perplexity and accuracy disagree:** on perplexity the zero point beat symmetric INT4 at group size
+  128, but on ARC-Easy it is 5.4 points *worse*. Small perplexity differences don't reliably predict
+  task accuracy, which is why this eval exists.
+- **0.5B is too weak to separate configs:** near chance on many questions, its INT4 deltas are mostly
+  noise (acc and acc_norm even disagree in sign), but 15–23% of its answers still change.
+
+**Head-to-head serving benchmark** ([scripts/bench_compare.py](scripts/bench_compare.py)): one
+workload (200 chat requests, output lengths 16–512, greedy, `ignore_eos` so every system generates
+the same tokens) against four systems on the same GPU and model: Hugging Face `generate` one request
+at a time, Hugging Face `generate` on padded batches, nanoserve, and vLLM. It runs an offline
+scenario (everything at once: peak throughput) and an online one (Poisson arrivals: TTFT and p99
+latency). Both servers are driven over the same OpenAI-compatible streaming API; the HF baselines run
+in-process, which only flatters them. A smoke test on the Mac exercised every path except vLLM. The
+real numbers come from `scripts/run_gpu.sh`, and `scripts/report.py` turns all results into
+`results/REPORT.md` with resume bullets built only from measured numbers.
+
 ## Running on an NVIDIA GPU (Phase 5 kernel, Phase 6 numbers)
 
 In Colab, pick **Runtime → Change runtime type → T4 GPU**, then run this in a cell:
@@ -269,7 +312,9 @@ In Colab, pick **Runtime → Change runtime type → T4 GPU**, then run this in 
 ```
 
 It runs every test (including the Triton ones) and every benchmark with `--device cuda`, using bf16
-on Ampere and newer GPUs and fp16 on a T4. Results go to `vLLm_Project/results/*.json`, named by
+on Ampere and newer GPUs and fp16 on a T4. It also installs vLLM into a separate environment for the
+Phase 6 comparison; if that install fails, the comparison runs without vLLM (`SKIP_VLLM=1` skips it on
+purpose). The whole run ends with `results/REPORT_cuda.md`: every table plus resume bullets. Results go to `vLLm_Project/results/*.json`, named by
 device. To bring them back, zip and download them from another cell:
 
 ```python
@@ -398,6 +443,9 @@ scripts/
   bench_speculative.py  0.5B draft + 1.5B target vs 1.5B alone, k sweep
   eval_quant.py     memory, WikiText-2 perplexity, agreement with bf16, decode speed
   bench_triton.py   Triton kernel vs eager / torch.compile, end-to-end (GPU only)
+  bench_compare.py  same workload on HF generate, nanoserve and vLLM: throughput, TTFT, p99
+  eval_accuracy.py  ARC-Easy zero-shot accuracy for bf16 / INT8 / INT4, paired 95% CIs
+  report.py         results/*.json -> REPORT.md tables + resume bullets (measured numbers only)
   run_gpu.sh        every test and benchmark on an NVIDIA GPU
 tests/
   test_model.py     attention vs SDPA, RoPE properties, causality, tied weights, HF parity

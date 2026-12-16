@@ -135,6 +135,17 @@ def test_legacy_completions(setup):
 
 
 @real_model
+def test_ignore_eos_extension_generates_exactly_max_tokens(setup):
+    _, client, _ = setup
+    short = client.chat.completions.create(model="m", messages=[{"role": "user", "content": "Say hi."}],
+                                           temperature=0, max_tokens=60)
+    assert short.choices[0].finish_reason == "stop" and short.usage.completion_tokens < 60
+    full = client.chat.completions.create(model="m", messages=[{"role": "user", "content": "Say hi."}],
+                                          temperature=0, max_tokens=60, extra_body={"ignore_eos": True})
+    assert full.choices[0].finish_reason == "length" and full.usage.completion_tokens == 60
+
+
+@real_model
 def test_seeded_sampling_is_reproducible(setup):
     _, client, _ = setup
     kw = dict(model="m", messages=MSGS, temperature=0.9, top_p=0.95, max_tokens=20, seed=42)

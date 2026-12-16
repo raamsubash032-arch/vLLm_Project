@@ -78,3 +78,20 @@ def test_quantized_model_memory_and_outputs():
         # Quantized logits should still rank like the original's.
         corr = torch.corrcoef(torch.stack([out.flatten(), base.flatten()]))[0, 1]
         assert corr > (0.99 if bits == 8 else 0.9), (bits, corr)
+
+
+def test_fake_quantize_matches_quantlinear_dequant_path():
+    from nanoserve.quantize import fake_quantize
+
+    torch.manual_seed(0)
+    ref = Transformer(TINY).eval()
+    q = quantize_model(copy.deepcopy(ref), 4, group_size=16)
+    for layer in q.layers:  # force the dequantize-then-matmul path everywhere
+        for mod in list(layer.attn.children()) + list(layer.mlp.children()):
+            if isinstance(mod, QuantLinear):
+                mod._fused = False
+    fake = fake_quantize(copy.deepcopy(q))
+    assert not any(isinstance(m, QuantLinear) for m in fake.modules())
+    ids = torch.randint(0, TINY.vocab_size, (2, 9))
+    with torch.no_grad():
+        torch.testing.assert_close(fake(ids), q(ids))

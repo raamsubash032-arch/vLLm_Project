@@ -137,3 +137,23 @@ def model_bytes(model: nn.Module) -> dict:
             if isinstance(mod, QuantLinear) or mod_name.startswith("layers."):
                 quant += n
     return {"total": total, "decoder_layers": quant, "embedding_and_norms": total - quant}
+
+
+def fake_quantize(model: nn.Module) -> nn.Module:
+    """Replace every QuantLinear with a plain nn.Linear holding its dequantized weight, in place.
+
+    Same numbers as QuantLinear's dequantize-then-matmul path (the rounding is
+    baked into the weight), but at full bf16 speed and memory. Used for accuracy
+    evals, where speed of the quantized kernel is beside the point.
+    """
+    for layer in model.layers:
+        for parent in (layer.attn, layer.mlp):
+            for name, child in list(parent.named_children()):
+                if isinstance(child, QuantLinear):
+                    lin = nn.Linear(child.in_features, child.out_features, bias=child.bias is not None,
+                                    device=child.qweight.device, dtype=child.dtype)
+                    lin.weight.data = child.dequantize()
+                    if child.bias is not None:
+                        lin.bias.data = child.bias.data
+                    setattr(parent, name, lin)
+    return model
