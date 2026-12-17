@@ -150,24 +150,40 @@ def main() -> None:
                         f"±{100 * r['delta_ci95']:.1f}" if "delta_ci95" in r else "–",
                         f"{100 * r['same_pick_as_bf16']:.1f}%" if "same_pick_as_bf16" in r else "–"]
                        for r in d["rows"]]), ""]
-    # Quantization bullet: largest model with both a perplexity and an accuracy result.
+    # Quantization bullets: largest model with results. With an accuracy eval, the INT4 bullet uses
+    # the INT4 config with the best accuracy (ties -> smaller weights) and compares it with
+    # round-to-nearest at the same group size; without one, the lowest-perplexity INT4 config.
     for name, d in reversed(quant):
         rows = {r["config"]: r for r in d["rows"]}
-        base, i4 = rows.get("bf16") or d["rows"][0], rows.get("int4-g32") or rows.get("int4-g128")
-        if not i4:
+        base = rows.get("bf16") or d["rows"][0]
+        int4 = [r for r in d["rows"] if "int4" in r["config"] and not r["config"].endswith("-sym")]
+        if not int4:
             continue
         acc_file = RES / name.replace("quant_", "accuracy_")
-        acc_txt = ""
+        acc = {}
         if acc_file.exists():
-            a = {r["config"]: r for r in json.loads(acc_file.read_text())["rows"]}
-            ai = a.get(i4["config"])
-            if ai and "delta_acc_norm" in ai and a.get("bf16", {}).get("n", 0) > 1000:
-                acc_txt = (f" and {100 * ai['delta_acc_norm']:+.1f} pts ARC-Easy accuracy "
-                           f"(±{100 * ai['delta_ci95']:.1f}, {ai['n']} questions)")
-        bullets.append(f"Implemented INT8/INT4 weight-only quantization: INT4 cuts {d['model'].split('/')[-1]} "
-                       f"weights by {100 * (1 - i4['weight_bytes'] / base['weight_bytes']):.0f}% for "
-                       f"+{i4['perplexity'] - base['perplexity']:.2f} WikiText-2 perplexity{acc_txt}. "
-                       f"[`{name}`]")
+            acc = {r["config"]: r for r in json.loads(acc_file.read_text())["rows"] if "delta_acc_norm" in r
+                   and r.get("n", 0) > 1000}
+        scored = [r for r in int4 if r["config"] in acc]
+        if scored:
+            i4 = max(scored, key=lambda r: (round(acc[r["config"]]["delta_acc_norm"], 3), -r["weight_bytes"]))
+        else:
+            i4 = min(int4, key=lambda r: r["perplexity"])
+        cfg_name, model_short = i4["config"], d["model"].split("/")[-1]
+        method = "GPTQ" if cfg_name.startswith("gptq") else "round-to-nearest"
+        group = cfg_name.split("-g")[1].split("-")[0]
+        txt = (f"{method} INT4 (group {group}{', act-order' if cfg_name.endswith('-act') else ''}) cuts "
+               f"{model_short} weights by {100 * (1 - i4['weight_bytes'] / base['weight_bytes']):.0f}% for "
+               f"+{i4['perplexity'] - base['perplexity']:.2f} WikiText-2 perplexity")
+        if cfg_name in acc:
+            a = acc[cfg_name]
+            txt += (f" and {100 * a['delta_acc_norm']:+.1f} ± {100 * a['delta_ci95']:.1f} pts ARC-Easy accuracy "
+                    f"({a['n']} questions)")
+            rtn = acc.get(f"int4-g{group}")
+            if method == "GPTQ" and rtn:
+                txt += f", vs {100 * rtn['delta_acc_norm']:+.1f} pts for round-to-nearest at the same size"
+        bullets.append(f"Implemented INT8/INT4 weight-only quantization with GPTQ: {txt}. [`{name}`]"
+                       if method == "GPTQ" else f"Implemented INT8/INT4 weight-only quantization: {txt}. [`{name}`]")
         i8 = rows.get("int8")
         if i8 and i8["decode_tok_s"] > base["decode_tok_s"] * 1.05:
             bullets.append(f"INT8 weights decode {i8['decode_tok_s'] / base['decode_tok_s']:.2f}× faster than "

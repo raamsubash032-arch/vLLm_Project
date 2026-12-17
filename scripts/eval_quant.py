@@ -2,8 +2,8 @@
 
     python scripts/eval_quant.py --device mps --dtype bfloat16
 
-For each config (bf16 baseline, INT8 per-channel, INT4 group-128 symmetric and
-asymmetric, INT4 group-32 asymmetric):
+For each config in scripts/quant_configs.py (bf16 baseline, INT8 per-channel,
+round-to-nearest INT4 variants, GPTQ INT4 variants), or the --configs subset:
 
 * weight memory (decoder layers quantized; embedding / lm_head kept in bf16);
 * WikiText-2 (test) perplexity over the first --eval-tokens tokens, in
@@ -12,13 +12,13 @@ asymmetric, INT4 group-32 asymmetric):
   token matches, and the mean KL divergence KL(bf16 || quantized);
 * greedy decode speed at batch size 1.
 
-Writes results/quant_<model>_<device>_<dtype>.json.
+Writes results/quant_<model>_<device>_<dtype>.json, merging into an existing
+file measured the same way.
 """
 
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import math
 import sys
@@ -30,19 +30,13 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from nanoserve.loader import load_model  # noqa: E402
 from nanoserve.model import KVCache  # noqa: E402
-from nanoserve.quantize import model_bytes, quantize_model  # noqa: E402
+from nanoserve.quantize import model_bytes  # noqa: E402
 from nanoserve.tokenizer import Tokenizer  # noqa: E402
-
-CONFIGS = [  # name, bits, group size, symmetric
-    ("bf16", None, None, None),
-    ("int8", 8, None, True),
-    ("int4-g128-sym", 4, 128, True),
-    ("int4-g128", 4, 128, False),
-    ("int4-g32", 4, 32, False),
-]
+from quant_configs import build, select, write_merged  # noqa: E402
 
 
 def sync(dev):
@@ -73,6 +67,7 @@ def main():
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--window", type=int, default=1024)
     ap.add_argument("--eval-tokens", type=int, default=65536)
+    ap.add_argument("--configs", nargs="*", default=None, help="subset to run (bf16 always runs)")
     args = ap.parse_args()
     dev, dtype = torch.device(args.device), getattr(torch, args.dtype)
 
@@ -80,7 +75,8 @@ def main():
     import pyarrow.parquet as pq
     text = "\n\n".join(pq.read_table(ROOT / "data/wikitext-2-raw-v1/test-00000-of-00001.parquet")
                        .column("text").to_pylist())
-    ids = torch.tensor(Tokenizer(model_dir).encode(text, add_special_tokens=False))
+    tok = Tokenizer(model_dir)
+    ids = torch.tensor(tok.encode(text, add_special_tokens=False))
     n_windows = min(args.eval_tokens, len(ids)) // args.window
     print(f"{args.model}: WikiText-2 test = {len(ids):,} tokens; evaluating {n_windows} windows x "
           f"{args.window} = {n_windows * args.window:,} tokens on {args.device}/{args.dtype}\n")
@@ -90,10 +86,10 @@ def main():
     windows = [ids[w * args.window:(w + 1) * args.window] for w in range(n_windows)]
     base_bytes = model_bytes(base)
     rows = []
-    print(f"{'config':<14} {'weights':>9} {'decoder':>9} {'ppl':>7} {'Δppl':>7} {'top-1 =bf16':>11} "
+    print(f"{'config':<18} {'weights':>9} {'decoder':>9} {'ppl':>7} {'Δppl':>7} {'top-1 =bf16':>11} "
           f"{'KL':>8} {'tok/s':>6}")
-    for name, bits, g, sym in CONFIGS:
-        m = base if bits is None else quantize_model(copy.deepcopy(base), bits, g or 128, sym)
+    for name in select(args.configs):
+        m, quant_s = build(base, name, tok, model_name=args.model)
         nll = kl = 0.0
         agree = count = 0
         with torch.inference_mode():
@@ -116,12 +112,13 @@ def main():
         tps = decode_tok_s(m, cfg, dev, dtype)
         row = {"config": name, "weight_bytes": mb["total"], "decoder_bytes": mb["decoder_layers"],
                "embedding_bytes": mb["embedding_and_norms"], "perplexity": ppl,
-               "top1_agreement": agree / count, "kl_vs_bf16": kl / count, "decode_tok_s": tps}
+               "top1_agreement": agree / count, "kl_vs_bf16": kl / count, "decode_tok_s": tps,
+               "quantize_s": quant_s}
         rows.append(row)
         base_ppl = rows[0]["perplexity"]
-        print(f"{name:<14} {mb['total'] / 2**20:7.0f}MB {mb['decoder_layers'] / 2**20:7.0f}MB {ppl:7.3f} "
-              f"{ppl - base_ppl:+7.3f} {row['top1_agreement']:10.1%} {row['kl_vs_bf16']:8.4f} {tps:6.1f}",
-              flush=True)
+        print(f"{name:<18} {mb['total'] / 2**20:7.0f}MB {mb['decoder_layers'] / 2**20:7.0f}MB {ppl:7.3f} "
+              f"{ppl - base_ppl:+7.3f} {row['top1_agreement']:10.1%} {row['kl_vs_bf16']:8.4f} {tps:6.1f}"
+              + (f"   (quantized in {quant_s:.0f}s)" if quant_s > 5 else ""), flush=True)
         if m is not base:
             del m
             if dev.type == "mps":
@@ -134,8 +131,9 @@ def main():
     tag = args.model.split("/")[-1]
     out = ROOT / "results" / f"quant_{tag}_{args.device}_{args.dtype}.json"
     out.parent.mkdir(exist_ok=True)
-    out.write_text(json.dumps({"model": args.model, "device": args.device, "dtype": args.dtype,
-                               "eval_tokens": count, "window": args.window, "rows": rows}, indent=2))
+    header = {"model": args.model, "device": args.device, "dtype": args.dtype,
+              "eval_tokens": count, "window": args.window}
+    out = write_merged(out, header, rows, ("model", "dtype", "eval_tokens", "window"))
     print(f"wrote {out.relative_to(ROOT)}")
 
 

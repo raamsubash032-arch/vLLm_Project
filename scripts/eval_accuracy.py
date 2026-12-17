@@ -1,4 +1,4 @@
-"""Phase 6 eval: multiple-choice accuracy (ARC-Easy) for bf16 vs INT8 vs INT4.
+"""Phase 6 eval: multiple-choice accuracy (ARC-Easy) for bf16 vs INT8 vs INT4 (RTN and GPTQ).
 
     python scripts/eval_accuracy.py --device mps --dtype bfloat16
     python scripts/eval_accuracy.py --model Qwen/Qwen2.5-1.5B-Instruct --device cuda --dtype float16
@@ -16,13 +16,14 @@ than the dequantize-every-step kernel. Also reports how often each config picks
 the same answer as bf16, and the 95% interval of the accuracy difference vs bf16
 (paired, so it is much tighter than either accuracy's own interval).
 
-Writes results/accuracy_<model>_<device>_<dtype>.json.
+Configs come from scripts/quant_configs.py; --configs runs a subset (bf16 always
+runs). Writes results/accuracy_<model>_<device>_<dtype>.json, merging into an
+existing file measured on the same questions.
 """
 
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import math
 import sys
@@ -34,18 +35,12 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from nanoserve.loader import load_model  # noqa: E402
-from nanoserve.quantize import fake_quantize, quantize_model  # noqa: E402
+from nanoserve.quantize import fake_quantize  # noqa: E402
 from nanoserve.tokenizer import Tokenizer  # noqa: E402
-
-CONFIGS = [  # name, bits, group size, symmetric
-    ("bf16", None, None, None),
-    ("int8", 8, None, True),
-    ("int4-g128-sym", 4, 128, True),
-    ("int4-g128", 4, 128, False),
-    ("int4-g32", 4, 32, False),
-]
+from quant_configs import build, select, write_merged  # noqa: E402
 DATA = ROOT / "data/ARC-Easy/test-00000-of-00001.parquet"
 
 
@@ -100,18 +95,22 @@ def main():
     ap.add_argument("--device", default="mps")
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--limit", type=int, default=None, help="first N questions (default: all 2,376)")
+    ap.add_argument("--configs", nargs="*", default=None, help="subset to run (bf16 always runs)")
     args = ap.parse_args()
     dev, dtype = torch.device(args.device), getattr(torch, args.dtype)
 
     base, cfg, model_dir = load_model(args.model, device=dev, dtype=dtype, max_positions=1024)
-    questions = load_questions(Tokenizer(model_dir), args.limit)
+    tok = Tokenizer(model_dir)
+    questions = load_questions(tok, args.limit)
     n = len(questions)
     print(f"{args.model} on {args.device}/{args.dtype}: ARC-Easy test, {n} questions, zero-shot\n")
-    print(f"{'config':<14} {'acc':>7} {'acc_norm':>9} {'Δacc_norm vs bf16':>20} {'same pick as bf16':>18} {'time':>6}")
+    print(f"{'config':<18} {'acc':>7} {'acc_norm':>9} {'Δacc_norm vs bf16':>20} {'same pick as bf16':>18} {'time':>6}")
 
     rows, base_norm, base_preds = [], None, None
-    for name, bits, g, sym in CONFIGS:
-        m = base if bits is None else fake_quantize(quantize_model(copy.deepcopy(base), bits, g or 128, sym))
+    for name in select(args.configs):
+        m, _ = build(base, name, tok, model_name=args.model)
+        if m is not base:
+            fake_quantize(m)
         t0 = time.perf_counter()
         preds = [score(m, q, dev) for q in questions]
         dt = time.perf_counter() - t0
@@ -127,7 +126,7 @@ def main():
             row.update({"delta_acc_norm": d, "delta_ci95": hw, "same_pick_as_bf16": same})
             delta_txt, same_txt = f"{100 * d:+.1f} ± {100 * hw:.1f} pts", f"{same:.1%}"
         rows.append(row)
-        print(f"{name:<14} {row['acc']:7.1%} {row['acc_norm']:9.1%} {delta_txt:>20} {same_txt:>18} {dt:5.0f}s",
+        print(f"{name:<18} {row['acc']:7.1%} {row['acc_norm']:9.1%} {delta_txt:>20} {same_txt:>18} {dt:5.0f}s",
               flush=True)
         if m is not base:
             del m
@@ -141,8 +140,9 @@ def main():
     tag = args.model.split("/")[-1]
     out = ROOT / "results" / f"accuracy_{tag}_{args.device}_{args.dtype}.json"
     out.parent.mkdir(exist_ok=True)
-    out.write_text(json.dumps({"model": args.model, "device": args.device, "dtype": args.dtype,
-                               "task": "arc_easy", "split": "test", "n": n, "rows": rows}, indent=2))
+    header = {"model": args.model, "device": args.device, "dtype": args.dtype,
+              "task": "arc_easy", "split": "test", "n": n}
+    out = write_merged(out, header, rows, ("model", "dtype", "task", "n"))
     print(f"wrote {out.relative_to(ROOT)}")
 
 

@@ -21,8 +21,10 @@ which reads int8 weights directly: at batch size 1 that is faster than bf16,
 because decoding is bound by memory traffic. Otherwise, and always for INT4,
 `QuantLinear` dequantizes the whole weight before the matmul: correct and
 portable, saves the memory, but slower than bf16. A fused INT4 kernel (Triton
-on NVIDIA) is what makes INT4 fast. Better quantizers than round-to-nearest
-(GPTQ, AWQ) cut the accuracy loss further.
+on NVIDIA) is what makes INT4 fast. GPTQ (nanoserve/gptq.py) picks the INT4
+codes to minimize each layer's output error on calibration data instead of
+rounding each weight; it produces the same storage format
+(`QuantLinear.from_int4_codes`).
 
 The embedding and lm_head are left in full precision: they are lookup / output
 layers where errors hurt most, and in tied models they share one matrix.
@@ -87,6 +89,27 @@ class QuantLinear(nn.Module):
         self.register_buffer("scale", scale.to(self.dtype))
         self._fused: bool | None = None  # INT8 only: does torch._weight_int8pack_mm work here? (tried once)
         self.bias = None if linear.bias is None else nn.Parameter(linear.bias.data.clone(), requires_grad=False)
+
+    @classmethod
+    def from_int4_codes(cls, linear: nn.Linear, codes: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor,
+                        group_size: int) -> "QuantLinear":
+        """Build an INT4 layer from codes chosen elsewhere (e.g. by GPTQ) instead of round-to-nearest.
+
+        codes: uint8 [out, in] in 0..15; scale, zero: [out, in / group_size]. Same storage format
+        as quantize_int4, so dequantize/forward/fake_quantize work unchanged.
+        """
+        self = cls.__new__(cls)
+        nn.Module.__init__(self)
+        self.bits, self.group_size = 4, group_size
+        self.in_features, self.out_features = linear.in_features, linear.out_features
+        self.dtype = linear.weight.dtype
+        dev = linear.weight.device
+        self.register_buffer("qweight", pack_int4(codes.to(device=dev, dtype=torch.uint8)))
+        self.register_buffer("scale", scale.to(device=dev, dtype=self.dtype))
+        self.register_buffer("zero", zero.to(device=dev, dtype=self.dtype))
+        self._fused = None
+        self.bias = None if linear.bias is None else nn.Parameter(linear.bias.data.clone(), requires_grad=False)
+        return self
 
     def dequantize(self) -> torch.Tensor:
         if self.bits == 8:

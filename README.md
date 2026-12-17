@@ -16,7 +16,7 @@ itself imports nothing from it.
 | 2 | KV-cache + streaming API (FastAPI, SSE) | ✅ done, up to 8.2× faster than naive |
 | 3 | Paged attention (block table, fixed-size KV blocks) | ✅ done, KV waste 62% → 1.6% |
 | 4 | Continuous batching scheduler | ✅ done, 5.4× sequential, 1.5× static; TTFT 4.3 s → 0.06 s |
-| 5 | Speculative decoding, INT8/INT4 quantization, fused Triton kernel | ✅ built and tested on Mac; Triton kernel and GPU numbers pending a GPU run |
+| 5 | Speculative decoding, INT8/INT4 quantization (round-to-nearest and GPTQ), fused Triton kernel | ✅ built and tested on Mac; GPTQ INT4 matches bf16 accuracy on 1.5B; Triton kernel and GPU numbers pending a GPU run |
 | 6 | Benchmarks vs HF and vLLM: throughput, TTFT, p99; accuracy after quantization | 🟡 accuracy eval done; head-to-head benchmark written and smoke-tested, numbers pending a GPU run |
 | 7 | Live dashboard, OpenAI-compatible API, Docker image | ✅ done (Docker images written, not yet built) |
 
@@ -249,9 +249,50 @@ Same eval on **Qwen2.5-1.5B** (32,768 tokens):
   costs +2.10 perplexity on 0.5B but +1.31 on 1.5B, consistent with larger models being more robust.
   Adding a zero point (asymmetric) cuts the loss by 35–50% compared with symmetric, and smaller groups
   help further on perplexity, though the Phase 6 accuracy eval below disagrees about the zero point.
-  GPTQ or AWQ would close more of the gap.
+  GPTQ (below) closes most of the gap.
 - **INT4 is slow here:** it dequantizes the whole weight before each matmul. Only a fused INT4 kernel
   (Triton, on NVIDIA) makes it fast.
+
+**GPTQ** ([nanoserve/gptq.py](nanoserve/gptq.py)): instead of rounding each weight on its own, it
+quantizes a layer's input columns one at a time and, after each, adjusts the columns not yet
+quantized to cancel the error in the layer's *output* on real activations (second-order, via a
+Cholesky factor of the inverse Hessian H = XXᵀ). Calibration is 128 windows × 512 tokens of
+WikiText-2 *train*, so it never sees the test text that perplexity is measured on. Layers are
+calibrated in order on the outputs of the already-quantized layers ("true sequential"), and
+`act_order` quantizes the columns with the largest activations first. The output is the same INT4
+format as round-to-nearest, so the engine, kernels and evals run it unchanged.
+
+| Qwen2.5-0.5B | Weights (decoder) | Perplexity | Δ | Top-1 same as bf16 | KL vs bf16 | Calibration |
+|---|---|---|---|---|---|---|
+| INT4 g128, round-to-nearest | 441 MB (181) | 19.66 | +3.38 | 76.6% | 0.217 | – |
+| GPTQ g128 | 441 MB (181) | 17.46 | +1.18 | 84.8% | 0.091 | 112 s |
+| GPTQ g128, act-order | 441 MB (181) | 17.52 | +1.23 | 85.6% | 0.083 | 128 s |
+| INT4 g32, round-to-nearest | 473 MB (213) | 18.38 | +2.10 | 82.1% | 0.128 | – |
+| GPTQ g32 | 473 MB (213) | 16.98 | +0.70 | 88.2% | 0.056 | 129 s |
+| GPTQ g32, act-order | 473 MB (213) | 17.08 | +0.79 | 88.4% | 0.052 | 111 s |
+
+| Qwen2.5-1.5B | Weights (decoder) | Perplexity | Δ | Top-1 same as bf16 | KL vs bf16 | Calibration |
+|---|---|---|---|---|---|---|
+| INT4 g128, round-to-nearest | 1,109 MB (664) | 12.36 | +1.56 | 79.1% | 0.197 | – |
+| GPTQ g128 | 1,109 MB (664) | 11.96 | +1.16 | 84.5% | 0.131 | 422 s |
+| **GPTQ g128, act-order** | **1,109 MB (664)** | **11.36** | **+0.56** | **87.6%** | **0.078** | 418 s |
+| INT4 g32, round-to-nearest | 1,226 MB (781) | 12.11 | +1.31 | 81.5% | 0.173 | – |
+| GPTQ g32 | 1,226 MB (781) | 11.36 | +0.55 | 87.8% | 0.080 | 346 s |
+| GPTQ g32, act-order | 1,226 MB (781) | 11.13 | +0.33 | 89.3% | 0.058 | 403 s |
+
+- **The best GPTQ variant cuts the perplexity cost of INT4 by 64–75%** at the same size: on 1.5B,
+  +0.56 instead of +1.56 at group 128. Plain GPTQ g128 on 1.5B gains less (+1.16, 26% less). Every
+  GPTQ g128 config beats round-to-nearest at group 32 (more weights) on perplexity, agreement and KL.
+- **Act-order matters on 1.5B** (+1.16 → +0.56 at group 128) but not on 0.5B, where it is within noise.
+- **The ARC-Easy eval (Phase 6, below) confirms it on a task:** round-to-nearest at group 128 lost
+  12.2 accuracy points on 1.5B; GPTQ with act-order loses none (+0.3 ± 1.2).
+- **Cost:** about 2 minutes (0.5B) and 7 minutes (1.5B) of calibration on this Mac, once. The column
+  loop is thousands of tiny sequential steps, so it runs on the CPU (4× faster than MPS here), and
+  modules sharing an input (q/k/v, gate/up) are quantized as one stacked matrix, which a test checks
+  gives identical codes. Results are cached in `checkpoints/gptq/`.
+- **Tests** ([tests/test_gptq.py](tests/test_gptq.py)): with an identity Hessian GPTQ reduces exactly
+  to round-to-nearest; on correlated inputs it cuts layer output error by ~47% (~75% with
+  act-order); stacking modules changes nothing; a whole model ends closer to full precision.
 
 **Triton kernel** ([nanoserve/kernels/rmsnorm.py](nanoserve/kernels/rmsnorm.py)): a fused
 residual-add + RMSNorm. It replaces about 7 eager kernel launches with one that reads each row once,
@@ -276,6 +317,10 @@ against bf16, with a 95% CI.
 | INT4 g128, symmetric | 72.9% | 69.3% | −6.8 ± 1.5 pts | 82.7% | +2.50 |
 | INT4 g128 | 67.4% | 64.0% | **−12.2 ± 1.7 pts** | 77.6% | +1.56 |
 | INT4 g32 | 72.5% | 71.8% | −4.3 ± 1.3 pts | 87.7% | +1.31 |
+| GPTQ g128 | 72.5% | 70.7% | −5.4 ± 1.4 pts | 84.8% | +1.16 |
+| **GPTQ g128, act-order** | **76.7%** | **76.4%** | **+0.3 ± 1.2 pts** | **89.7%** | **+0.56** |
+| GPTQ g32 | 75.2% | 75.1% | −1.0 ± 1.1 pts | 90.7% | +0.55 |
+| GPTQ g32, act-order | 75.0% | 75.2% | −1.0 ± 1.1 pts | 91.2% | +0.33 |
 
 | Qwen2.5-0.5B | acc | acc_norm | Δacc_norm vs bf16 | same pick as bf16 |
 |---|---|---|---|---|
@@ -284,9 +329,17 @@ against bf16, with a 95% CI.
 | INT4 g128, symmetric | 63.3% | 61.1% | +1.7 ± 1.7 pts | 76.6% |
 | INT4 g128 | 62.0% | 59.0% | −0.4 ± 1.4 pts | 82.6% |
 | INT4 g32 | 64.9% | 57.8% | −1.6 ± 1.4 pts | 85.3% |
+| GPTQ g128 | 61.3% | 57.8% | −1.6 ± 1.6 pts | 79.5% |
+| GPTQ g128, act-order | 64.4% | 60.3% | +0.9 ± 1.3 pts | 85.6% |
+| GPTQ g32 | 65.3% | 59.8% | +0.5 ± 1.2 pts | 87.9% |
+| GPTQ g32, act-order | 64.8% | 61.2% | +1.9 ± 1.3 pts | 85.2% |
 
 - **INT8 is free:** no measurable accuracy change on either model, and 97% of answers are identical.
 - **Round-to-nearest INT4 costs real accuracy on 1.5B:** 4.3 points at best (group size 32).
+- **GPTQ with act-order removes that loss:** +0.3 ± 1.2 points at group 128, the same size as the
+  round-to-nearest config that lost 12.2. It keeps 90% of bf16's answers, against 78%.
+- **Act-order is what does it at group 128:** plain GPTQ g128 still loses 5.4 points. At group 32
+  both GPTQ variants are within about a point of bf16.
 - **Perplexity and accuracy disagree:** on perplexity the zero point beat symmetric INT4 at group size
   128, but on ARC-Easy it is 5.4 points *worse*. Small perplexity differences don't reliably predict
   task accuracy, which is why this eval exists.
@@ -430,6 +483,7 @@ nanoserve/
   llm_engine.py LLMEngine: runs the schedule each step, streams tokens, background thread
   speculative.py  draft-then-verify decoding, greedy and rejection sampling
   quantize.py INT8 per-channel / INT4 group-wise weight-only, QuantLinear, fused INT8 matmul
+  gptq.py     GPTQ: error-compensating INT4 with act-order, layer-by-layer calibration
   kernels/    Triton fused add+RMSNorm (CUDA only; PyTorch fallback everywhere else)
   server.py   FastAPI app: /health, /stats, /dashboard, /generate, and the /v1 routes
   openai_api.py OpenAI-compatible /v1/chat/completions, /v1/completions, /v1/models; stop strings
@@ -445,6 +499,7 @@ scripts/
   bench_triton.py   Triton kernel vs eager / torch.compile, end-to-end (GPU only)
   bench_compare.py  same workload on HF generate, nanoserve and vLLM: throughput, TTFT, p99
   eval_accuracy.py  ARC-Easy zero-shot accuracy for bf16 / INT8 / INT4, paired 95% CIs
+  quant_configs.py  the quantization configs both evals share (RTN and GPTQ), GPTQ cache, result merging
   report.py         results/*.json -> REPORT.md tables + resume bullets (measured numbers only)
   run_gpu.sh        every test and benchmark on an NVIDIA GPU
 tests/
@@ -454,6 +509,7 @@ tests/
   test_continuous.py  staggered arrivals, chunked prefill, forced preemption, abort, threads == alone
   test_speculative.py greedy == target alone, perfect draft, rejection-sampling distribution
   test_quantize.py    pack/unpack, error bounds, asymmetric vs symmetric, fused == dequant
+  test_gptq.py        GPTQ == RTN with identity Hessian, beats RTN on output error, whole model
   test_triton.py      kernel vs reference, whole model with kernel on/off (GPU only)
   test_openai_api.py  official openai client: chat, completions, streaming, stop, seed, errors
 Dockerfile, Dockerfile.cuda  CPU and NVIDIA images

@@ -58,6 +58,10 @@ Target Qwen/Qwen2.5-1.5B-Instruct, draft Qwen/Qwen2.5-0.5B-Instruct.
 | int4-g128-sym | 463 | 22.86 | 70.7% | 4.05 |
 | int4-g128 | 463 | 19.66 | 76.6% | 4.40 |
 | int4-g32 | 496 | 18.38 | 82.1% | 4.03 |
+| gptq-int4-g128 | 463 | 17.46 | 84.8% | 6.57 |
+| gptq-int4-g128-act | 463 | 17.52 | 85.6% | 6.53 |
+| gptq-int4-g32 | 496 | 16.98 | 88.2% | 6.43 |
+| gptq-int4-g32-act | 496 | 17.08 | 88.4% | 4.98 |
 
 ## Quantization: Qwen/Qwen2.5-1.5B-Instruct (mps, bfloat16): `quant_Qwen2.5-1.5B-Instruct_mps_bfloat16.json`
 
@@ -68,6 +72,10 @@ Target Qwen/Qwen2.5-1.5B-Instruct, draft Qwen/Qwen2.5-0.5B-Instruct.
 | int4-g128-sym | 1,163 | 13.30 | 76.9% | 1.43 |
 | int4-g128 | 1,163 | 12.36 | 79.1% | 1.51 |
 | int4-g32 | 1,286 | 12.11 | 81.5% | 1.50 |
+| gptq-int4-g128 | 1,163 | 11.96 | 84.5% | 1.80 |
+| gptq-int4-g128-act | 1,163 | 11.36 | 87.6% | 1.81 |
+| gptq-int4-g32 | 1,286 | 11.36 | 87.8% | 1.52 |
+| gptq-int4-g32-act | 1,286 | 11.13 | 89.3% | 1.53 |
 
 ## ARC-Easy accuracy: Qwen/Qwen2.5-0.5B-Instruct (mps, bfloat16, 2376 questions): `accuracy_Qwen2.5-0.5B-Instruct_mps_bfloat16.json`
 
@@ -78,6 +86,10 @@ Target Qwen/Qwen2.5-1.5B-Instruct, draft Qwen/Qwen2.5-0.5B-Instruct.
 | int4-g128-sym | 63.3% | 61.1% | +1.7 pts | ±1.7 | 76.6% |
 | int4-g128 | 62.0% | 59.0% | -0.4 pts | ±1.4 | 82.6% |
 | int4-g32 | 64.9% | 57.8% | -1.6 pts | ±1.4 | 85.3% |
+| gptq-int4-g128 | 61.3% | 57.8% | -1.6 pts | ±1.6 | 79.5% |
+| gptq-int4-g128-act | 64.4% | 60.3% | +0.9 pts | ±1.3 | 85.6% |
+| gptq-int4-g32 | 65.3% | 59.8% | +0.5 pts | ±1.2 | 87.9% |
+| gptq-int4-g32-act | 64.8% | 61.2% | +1.9 pts | ±1.3 | 85.2% |
 
 ## ARC-Easy accuracy: Qwen/Qwen2.5-1.5B-Instruct (mps, bfloat16, 2376 questions): `accuracy_Qwen2.5-1.5B-Instruct_mps_bfloat16.json`
 
@@ -88,6 +100,10 @@ Target Qwen/Qwen2.5-1.5B-Instruct, draft Qwen/Qwen2.5-0.5B-Instruct.
 | int4-g128-sym | 72.9% | 69.3% | -6.8 pts | ±1.5 | 82.7% |
 | int4-g128 | 67.4% | 64.0% | -12.2 pts | ±1.7 | 77.6% |
 | int4-g32 | 72.5% | 71.8% | -4.3 pts | ±1.3 | 87.7% |
+| gptq-int4-g128 | 72.5% | 70.7% | -5.4 pts | ±1.4 | 84.8% |
+| gptq-int4-g128-act | 76.7% | 76.4% | +0.3 pts | ±1.2 | 89.7% |
+| gptq-int4-g32 | 75.2% | 75.1% | -1.0 pts | ±1.1 | 90.7% |
+| gptq-int4-g32-act | 75.0% | 75.2% | -1.0 pts | ±1.1 | 91.2% |
 
 ## Resume bullets (measured numbers only)
 
@@ -95,5 +111,5 @@ Target Qwen/Qwen2.5-1.5B-Instruct, draft Qwen/Qwen2.5-0.5B-Instruct.
 - Implemented a paged KV-cache with block tables, cutting reserved-but-unused KV memory from 62% to 1.6% (simulated long-tailed traffic). [`paged_mps_bfloat16.json`]
 - Built a continuous-batching scheduler (chunked prefill, preemption): at 16 req/s, 1.53× the throughput of static batching and mean time-to-first-token 4.32 s → 0.06 s (mps). [`serving_mps_bfloat16.json`]
 - Added speculative decoding with a Qwen2.5-0.5B-Instruct draft model (1.10× faster decoding on mps; the verify step is lossless, so greedy output matches the target model exactly in fp32). [`speculative_mps_bfloat16.json`]
-- Implemented INT8/INT4 weight-only quantization: INT4 cuts Qwen2.5-1.5B-Instruct weights by 58% for +1.31 WikiText-2 perplexity and -4.3 pts ARC-Easy accuracy (±1.3, 2376 questions). [`quant_Qwen2.5-1.5B-Instruct_mps_bfloat16.json`]
+- Implemented INT8/INT4 weight-only quantization with GPTQ: GPTQ INT4 (group 128, act-order) cuts Qwen2.5-1.5B-Instruct weights by 62% for +0.56 WikiText-2 perplexity and +0.3 ± 1.2 pts ARC-Easy accuracy (2376 questions), vs -12.2 pts for round-to-nearest at the same size. [`quant_Qwen2.5-1.5B-Instruct_mps_bfloat16.json`]
 - INT8 weights decode 1.37× faster than bfloat16 on Qwen2.5-1.5B-Instruct (mps) for +0.02 perplexity. [`quant_Qwen2.5-1.5B-Instruct_mps_bfloat16.json`]

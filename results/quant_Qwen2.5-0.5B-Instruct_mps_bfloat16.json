@@ -54,6 +54,50 @@
       "top1_agreement": 0.8205950635386119,
       "kl_vs_bf16": 0.12774583274900972,
       "decode_tok_s": 4.0305204018366645
+    },
+    {
+      "config": "gptq-int4-g128",
+      "weight_bytes": 462507776,
+      "decoder_bytes": 190236672,
+      "embedding_bytes": 272271104,
+      "perplexity": 17.45727048711518,
+      "top1_agreement": 0.8479502688172043,
+      "kl_vs_bf16": 0.09084964579268053,
+      "decode_tok_s": 6.573153065748163,
+      "quantize_s": 111.7668963340002
+    },
+    {
+      "config": "gptq-int4-g128-act",
+      "weight_bytes": 462507776,
+      "decoder_bytes": 190236672,
+      "embedding_bytes": 272271104,
+      "perplexity": 17.516013529616586,
+      "top1_agreement": 0.8560606060606061,
+      "kl_vs_bf16": 0.08325543757874013,
+      "decode_tok_s": 6.534208893502226,
+      "quantize_s": 127.9765116669987
+    },
+    {
+      "config": "gptq-int4-g32",
+      "weight_bytes": 496054016,
+      "decoder_bytes": 223782912,
+      "embedding_bytes": 272271104,
+      "perplexity": 16.980937986858024,
+      "top1_agreement": 0.8815982404692082,
+      "kl_vs_bf16": 0.05567696145785752,
+      "decode_tok_s": 6.429529462546734,
+      "quantize_s": 129.25543512500008
+    },
+    {
+      "config": "gptq-int4-g32-act",
+      "weight_bytes": 496054016,
+      "decoder_bytes": 223782912,
+      "embedding_bytes": 272271104,
+      "perplexity": 17.075864078421795,
+      "top1_agreement": 0.884011485826002,
+      "kl_vs_bf16": 0.05161156079286704,
+      "decode_tok_s": 4.977477449232219,
+      "quantize_s": 111.0842257080003
     }
   ]
 }
